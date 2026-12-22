@@ -1,14 +1,14 @@
 use iced::gradient;
 use iced::theme::Palette;
 use iced::widget::{button, checkbox, container, scrollable, text_input};
-use iced::{color, Background, Border, Color, Radians, Shadow, Theme, Vector};
+use iced::{color, Background, Border, Color, Radians, Shadow, Theme};
 
 // ── Paleta Cyber Shield Emerald & Indigo ──────────────────────────────────────
 pub const BG_DEEP: Color = color!(0x070b14);
 pub const BG_SLATE: Color = color!(0x0f172a);
-pub const SURFACE_SIDEBAR: Color = color!(0x0a101d, 0.96);
-pub const SURFACE_CARD: Color = color!(0x111a2c, 0.86);
-pub const SURFACE_CARD_ALT: Color = color!(0x152036, 0.92);
+pub const SURFACE_SIDEBAR: Color = color!(0x090f1b);
+pub const SURFACE_CARD: Color = color!(0x10192b);
+pub const SURFACE_CARD_ALT: Color = color!(0x131f36);
 pub const SURFACE_INPUT: Color = color!(0x0c1424, 0.95);
 pub const BORDER_SUBTLE: Color = color!(0x243249, 0.85);
 pub const BORDER_BRIGHT: Color = color!(0x334155);
@@ -58,56 +58,52 @@ pub fn app_background(_theme: &Theme) -> container::Style {
 }
 
 pub fn sidebar_style(_theme: &Theme) -> container::Style {
+    let grad = gradient::Linear::new(Radians(3.14))
+        .add_stop(0.0, color!(0x0c1322))
+        .add_stop(1.0, SURFACE_SIDEBAR);
+
     container::Style {
-        background: Some(Background::Color(SURFACE_SIDEBAR)),
+        background: Some(Background::Gradient(grad.into())),
         border: Border {
-            color: with_alpha(INDIGO, 0.22),
+            color: with_alpha(INDIGO_SOFT, 0.30),
             width: 1.0,
             radius: 0.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-            offset: Vector::new(4.0, 0.0),
-            blur_radius: 18.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
     }
 }
 
 pub fn header_style(_theme: &Theme) -> container::Style {
     let grad = gradient::Linear::new(Radians(1.57))
-        .add_stop(0.0, color!(0x10192b, 0.94))
-        .add_stop(1.0, color!(0x121f36, 0.90));
+        .add_stop(0.0, color!(0x111c30))
+        .add_stop(1.0, color!(0x14243e));
 
     container::Style {
         background: Some(Background::Gradient(grad.into())),
         border: Border {
-            color: with_alpha(CYAN, 0.28),
+            color: with_alpha(CYAN_SOFT, 0.38),
             width: 1.0,
             radius: 14.0.into(),
         },
-        shadow: Shadow {
-            color: with_alpha(CYAN, 0.08),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
     }
 }
 
 pub fn card_style(_theme: &Theme) -> container::Style {
+    let grad = gradient::Linear::new(Radians(3.14))
+        .add_stop(0.0, color!(0x142038))
+        .add_stop(1.0, SURFACE_CARD);
+
     container::Style {
-        background: Some(Background::Color(SURFACE_CARD)),
+        background: Some(Background::Gradient(grad.into())),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: color!(0x2a3b57),
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 10.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
     }
 }
@@ -118,63 +114,49 @@ pub fn card_highlight_style(accent: Color) -> impl Fn(&Theme) -> container::Styl
 
 pub fn card_maybe_highlight_style(accent: Option<Color>) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| match accent {
-        Some(a) => container::Style {
-            background: Some(Background::Color(SURFACE_CARD_ALT)),
-            border: Border {
-                color: with_alpha(a, 0.45),
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            shadow: Shadow {
-                color: with_alpha(a, 0.12),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
-            text_color: Some(TEXT_PRIMARY),
-        },
-        None => container::Style {
-            background: Some(Background::Color(SURFACE_CARD)),
-            border: Border {
-                color: BORDER_SUBTLE,
-                width: 1.0,
-                radius: 12.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 10.0,
-            },
-            text_color: Some(TEXT_PRIMARY),
-        },
+        Some(a) => {
+            let grad = gradient::Linear::new(Radians(3.14))
+                .add_stop(0.0, color!(0x192844))
+                .add_stop(1.0, SURFACE_CARD_ALT);
+
+            container::Style {
+                background: Some(Background::Gradient(grad.into())),
+                border: Border {
+                    color: with_alpha(a, 0.60),
+                    width: 1.2,
+                    radius: 12.0.into(),
+                },
+                shadow: Shadow::default(),
+                text_color: Some(TEXT_PRIMARY),
+            }
+        }
+        None => card_style(_theme),
     }
 }
 
 pub fn dry_run_panel_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(color!(0x091321, 0.96))),
+        background: Some(Background::Color(color!(0x0c1626))),
         border: Border {
-            color: with_alpha(AMBER, 0.50),
-            width: 1.2,
+            color: with_alpha(AMBER, 0.65),
+            width: 1.5,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: with_alpha(AMBER, 0.10),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
     }
 }
 
 pub fn metric_chip_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(with_alpha(accent, 0.10))),
+        background: Some(Background::Color(with_alpha(accent, 0.12))),
         border: Border {
-            color: with_alpha(accent, 0.34),
+            color: with_alpha(accent, 0.42),
             width: 1.0,
             radius: 10.0.into(),
         },
-        ..Default::default()
+        shadow: Shadow::default(),
+        text_color: Some(TEXT_PRIMARY),
     }
 }
 
@@ -182,28 +164,28 @@ pub fn badge_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(with_alpha(accent, 0.16))),
         border: Border {
-            color: with_alpha(accent, 0.48),
+            color: with_alpha(accent, 0.55),
             width: 1.0,
-            radius: 999.0.into(),
+            radius: 10.0.into(),
         },
+        shadow: Shadow::default(),
         text_color: Some(accent),
-        ..Default::default()
     }
 }
 
 pub fn gauge_card_style(_theme: &Theme) -> container::Style {
+    let grad = gradient::Linear::new(Radians(3.14))
+        .add_stop(0.0, color!(0x121e36))
+        .add_stop(1.0, color!(0x0d1526));
+
     container::Style {
-        background: Some(Background::Color(color!(0x0d1526, 0.92))),
+        background: Some(Background::Gradient(grad.into())),
         border: Border {
-            color: with_alpha(EMERALD, 0.28),
+            color: with_alpha(EMERALD, 0.40),
             width: 1.0,
             radius: 14.0.into(),
         },
-        shadow: Shadow {
-            color: with_alpha(EMERALD, 0.08),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 12.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(TEXT_PRIMARY),
     }
 }
@@ -215,11 +197,7 @@ pub fn active_bar_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
             radius: 4.0.into(),
             ..Default::default()
         },
-        shadow: Shadow {
-            color: with_alpha(accent, 0.70),
-            offset: Vector::new(0.0, 0.0),
-            blur_radius: 8.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -231,6 +209,7 @@ pub fn accent_strip_style(accent: Color) -> impl Fn(&Theme) -> container::Style 
             radius: 4.0.into(),
             ..Default::default()
         },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -251,29 +230,21 @@ pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
             background: Some(base_grad(EMERALD, color!(0x059669))),
             text_color: color!(0x02120c),
             border: Border {
-                color: with_alpha(EMERALD_SOFT, 0.65),
+                color: with_alpha(EMERALD_SOFT, 0.80),
                 width: 1.0,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(EMERALD, 0.30),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Hovered => button::Style {
-            background: Some(base_grad(EMERALD_SOFT, EMERALD)),
+            background: Some(base_grad(color!(0x6ee7b7), EMERALD_SOFT)),
             text_color: color!(0x02120c),
             border: Border {
-                color: color!(0x6ee7b7),
-                width: 1.0,
+                color: color!(0xa7f3d0),
+                width: 1.5,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(EMERALD, 0.48),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 14.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Pressed => button::Style {
             background: Some(Background::Color(color!(0x047857))),
@@ -301,32 +272,24 @@ pub fn btn_primary(_theme: &Theme, status: button::Status) -> button::Style {
 pub fn btn_accent(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(with_alpha(accent, 0.22))),
+            background: Some(Background::Color(with_alpha(accent, 0.24))),
             text_color: TEXT_PRIMARY,
             border: Border {
-                color: with_alpha(accent, 0.72),
+                color: with_alpha(accent, 0.78),
                 width: 1.0,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(accent, 0.20),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Hovered => button::Style {
             background: Some(Background::Color(accent)),
             text_color: BG_DEEP,
             border: Border {
-                color: accent,
-                width: 1.0,
+                color: TEXT_PRIMARY,
+                width: 1.2,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(accent, 0.45),
-                offset: Vector::new(0.0, 3.0),
-                blur_radius: 14.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Pressed => button::Style {
             background: Some(Background::Color(with_alpha(accent, 0.80))),
@@ -352,30 +315,35 @@ pub fn btn_accent(accent: Color) -> impl Fn(&Theme, button::Status) -> button::S
 }
 
 pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
+    let base_grad = |c1: Color, c2: Color| {
+        Background::Gradient(
+            gradient::Linear::new(Radians(3.14))
+                .add_stop(0.0, c1)
+                .add_stop(1.0, c2)
+                .into(),
+        )
+    };
+
     match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(color!(0x172238))),
+            background: Some(base_grad(color!(0x1c2942), color!(0x152035))),
             text_color: TEXT_PRIMARY,
             border: Border {
-                color: with_alpha(INDIGO_SOFT, 0.42),
+                color: with_alpha(INDIGO_SOFT, 0.50),
                 width: 1.0,
                 radius: 9.0.into(),
             },
             shadow: Shadow::default(),
         },
         button::Status::Hovered => button::Style {
-            background: Some(Background::Color(color!(0x1f2e4b))),
+            background: Some(base_grad(color!(0x273a5e), color!(0x1e2e4d))),
             text_color: TEXT_PRIMARY,
             border: Border {
                 color: CYAN_SOFT,
-                width: 1.0,
+                width: 1.5,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(CYAN, 0.22),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Pressed => button::Style {
             background: Some(Background::Color(color!(0x0f182a))),
@@ -403,10 +371,10 @@ pub fn btn_secondary(_theme: &Theme, status: button::Status) -> button::Style {
 pub fn btn_danger(_theme: &Theme, status: button::Status) -> button::Style {
     match status {
         button::Status::Active => button::Style {
-            background: Some(Background::Color(with_alpha(ROSE, 0.18))),
-            text_color: color!(0xfda4af),
+            background: Some(Background::Color(with_alpha(ROSE, 0.20))),
+            text_color: color!(0xfecdd3),
             border: Border {
-                color: with_alpha(ROSE, 0.58),
+                color: with_alpha(ROSE, 0.65),
                 width: 1.0,
                 radius: 9.0.into(),
             },
@@ -416,15 +384,11 @@ pub fn btn_danger(_theme: &Theme, status: button::Status) -> button::Style {
             background: Some(Background::Color(ROSE)),
             text_color: TEXT_PRIMARY,
             border: Border {
-                color: color!(0xfb7185),
-                width: 1.0,
+                color: color!(0xfda4af),
+                width: 1.5,
                 radius: 9.0.into(),
             },
-            shadow: Shadow {
-                color: with_alpha(ROSE, 0.35),
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 12.0,
-            },
+            shadow: Shadow::default(),
         },
         button::Status::Pressed => button::Style {
             background: Some(Background::Color(color!(0xbe123c))),
@@ -452,41 +416,61 @@ pub fn btn_danger(_theme: &Theme, status: button::Status) -> button::Style {
 pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         if active {
-            let bg = match status {
-                button::Status::Hovered => with_alpha(EMERALD, 0.22),
-                _ => with_alpha(EMERALD, 0.16),
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: EMERALD_SOFT,
-                border: Border {
-                    color: with_alpha(EMERALD, 0.45),
-                    width: 1.0,
-                    radius: 10.0.into(),
+            match status {
+                button::Status::Hovered => button::Style {
+                    background: Some(Background::Color(color!(0x133c34))),
+                    text_color: color!(0xa7f3d0),
+                    border: Border {
+                        color: color!(0x6ee7b7),
+                        width: 1.5,
+                        radius: 10.0.into(),
+                    },
+                    shadow: Shadow::default(),
                 },
-                shadow: Shadow {
-                    color: with_alpha(EMERALD, 0.12),
-                    offset: Vector::new(0.0, 2.0),
-                    blur_radius: 8.0,
+                button::Status::Pressed => button::Style {
+                    background: Some(Background::Color(color!(0x0a2520))),
+                    text_color: TEXT_PRIMARY,
+                    border: Border {
+                        color: EMERALD,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    shadow: Shadow::default(),
                 },
+                _ => {
+                    let grad = gradient::Linear::new(Radians(1.57))
+                        .add_stop(0.0, color!(0x10332d))
+                        .add_stop(1.0, color!(0x0c2422));
+
+                    button::Style {
+                        background: Some(Background::Gradient(grad.into())),
+                        text_color: EMERALD_SOFT,
+                        border: Border {
+                            color: with_alpha(EMERALD, 0.60),
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                    }
+                }
             }
         } else {
             match status {
                 button::Status::Hovered => button::Style {
-                    background: Some(Background::Color(with_alpha(INDIGO, 0.14))),
+                    background: Some(Background::Color(color!(0x1c2b47))),
                     text_color: TEXT_PRIMARY,
                     border: Border {
-                        color: with_alpha(INDIGO_SOFT, 0.30),
+                        color: with_alpha(CYAN_SOFT, 0.60),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
                     shadow: Shadow::default(),
                 },
                 button::Status::Pressed => button::Style {
-                    background: Some(Background::Color(with_alpha(INDIGO, 0.22))),
+                    background: Some(Background::Color(color!(0x142138))),
                     text_color: TEXT_PRIMARY,
                     border: Border {
-                        color: with_alpha(INDIGO_SOFT, 0.40),
+                        color: with_alpha(CYAN, 0.70),
                         width: 1.0,
                         radius: 10.0.into(),
                     },
@@ -494,7 +478,7 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
                 },
                 _ => button::Style {
                     background: Some(Background::Color(Color::TRANSPARENT)),
-                    text_color: TEXT_SECONDARY,
+                    text_color: color!(0xcbd5e1),
                     border: Border {
                         color: Color::TRANSPARENT,
                         width: 0.0,
@@ -509,38 +493,41 @@ pub fn btn_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style
 
 pub fn btn_filter_pill(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered);
         if active {
             button::Style {
-                background: Some(Background::Color(with_alpha(accent, 0.24))),
+                background: Some(Background::Color(with_alpha(
+                    accent,
+                    if hovered { 0.36 } else { 0.24 },
+                ))),
                 text_color: TEXT_PRIMARY,
                 border: Border {
-                    color: accent,
-                    width: 1.0,
-                    radius: 999.0.into(),
+                    color: if hovered { TEXT_PRIMARY } else { accent },
+                    width: if hovered { 1.2 } else { 1.0 },
+                    radius: 12.0.into(),
                 },
-                shadow: Shadow {
-                    color: with_alpha(accent, 0.22),
-                    offset: Vector::new(0.0, 1.0),
-                    blur_radius: 6.0,
-                },
+                shadow: Shadow::default(),
             }
         } else {
-            let hovered = matches!(status, button::Status::Hovered);
             button::Style {
                 background: Some(Background::Color(if hovered {
-                    color!(0x1b2740)
+                    color!(0x223352)
                 } else {
-                    color!(0x0f172a, 0.72)
+                    color!(0x111a2e)
                 })),
-                text_color: if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                text_color: if hovered {
+                    TEXT_PRIMARY
+                } else {
+                    color!(0xcbd5e1)
+                },
                 border: Border {
                     color: if hovered {
-                        with_alpha(accent, 0.50)
+                        with_alpha(accent, 0.70)
                     } else {
-                        BORDER_SUBTLE
+                        color!(0x2a3b57)
                     },
                     width: 1.0,
-                    radius: 999.0.into(),
+                    radius: 12.0.into(),
                 },
                 shadow: Shadow::default(),
             }
