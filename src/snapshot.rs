@@ -83,8 +83,8 @@ pub fn create_snapshot_from_plan(label: &str, plan: &[DryRunItem]) -> Snapshot {
             hive: "HKCU".to_string(),
             subkey: item.subkey.clone(),
             value_name: item.value_name.clone(),
-            previous_value: item.current,
-            new_value: item.target,
+            previous_value: item.current.clone(),
+            new_value: item.target.clone(),
         })
         .collect();
 
@@ -142,7 +142,7 @@ where
 {
     let mut restored = 0;
     for entry in snapshot.entries.iter().rev() {
-        writer(&entry.subkey, &entry.value_name, entry.previous_value)?;
+        writer(&entry.subkey, &entry.value_name, entry.previous_value.clone())?;
         restored += 1;
     }
     Ok(restored)
@@ -191,8 +191,10 @@ mod tests {
         assert_eq!(snap.entries[0].previous_value, RegistryValue::Dword(1));
         assert_eq!(snap.entries[0].new_value, RegistryValue::Dword(0));
 
-        let temp_dir =
-            std::env::temp_dir().join(format!("safetune_test_{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "safetune_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
         save_snapshot_to_dir(&snap, &temp_dir).unwrap();
         let loaded = list_snapshots_from_dir(&temp_dir);
         assert_eq!(loaded.len(), 1);
@@ -223,5 +225,46 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(restored[0].2, RegistryValue::Absent);
         assert_eq!(restored[1].2, RegistryValue::Dword(1));
+    }
+
+    #[test]
+    fn reg_sz_serialization_dry_run_and_rollback() {
+        let tweaks = catalog();
+        let selected = vec![
+            "menu_show_delay_zero".to_string(),
+            "fast_hung_app_timeout".to_string(),
+        ];
+        let plan = build_dry_run_plan_with(&selected, &tweaks, |t| match t.id {
+            "menu_show_delay_zero" => RegistryValue::RegSz("400".to_string()),
+            "fast_hung_app_timeout" => RegistryValue::RegSz("2000".to_string()),
+            _ => RegistryValue::Absent,
+        });
+
+        assert_eq!(plan.len(), 2);
+        let menu = plan.iter().find(|i| i.tweak_id == "menu_show_delay_zero").unwrap();
+        let hung = plan.iter().find(|i| i.tweak_id == "fast_hung_app_timeout").unwrap();
+        assert!(menu.will_change);
+        assert!(!hung.will_change);
+        assert_eq!(menu.current, RegistryValue::RegSz("400".to_string()));
+        assert_eq!(menu.target, RegistryValue::RegSz("0".to_string()));
+
+        let snap = create_snapshot_from_plan("RegSz test", &plan);
+        assert_eq!(snap.entries.len(), 1);
+
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("RegSz"));
+        let decoded: Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snap);
+
+        let mut restored = Vec::new();
+        let count = rollback_snapshot_with(&decoded, |subkey, val_name, val| {
+            restored.push((subkey.to_string(), val_name.to_string(), val));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(restored[0].0, r"Control Panel\Desktop");
+        assert_eq!(restored[0].1, "MenuShowDelay");
+        assert_eq!(restored[0].2, RegistryValue::RegSz("400".to_string()));
     }
 }
