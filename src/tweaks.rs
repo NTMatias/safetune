@@ -1,6 +1,48 @@
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use serde::{Deserialize, Serialize};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn is_running_as_admin() -> bool {
+    let mut cmd = Command::new("net");
+    cmd.arg("session");
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub fn relaunch_as_admin() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("No se pudo obtener la ruta del ejecutable: {}", e))?;
+    let exe_str = exe.to_string_lossy().replace('\'', "''");
+    let script = format!("Start-Process '{}' -Verb RunAs", exe_str);
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("No se pudo solicitar elevación UAC: {}", e))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err("La elevación como Administrador fue cancelada o rechazada.".to_string())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RiskLevel {
@@ -32,14 +74,6 @@ impl RarityTag {
             RarityTag::Common => "Común",
             RarityTag::Uncommon => "Poco común",
             RarityTag::PowerUser => "Raro / Pro",
-        }
-    }
-
-    pub fn badge_label(self) -> &'static str {
-        match self {
-            RarityTag::Common => "COMÚN",
-            RarityTag::Uncommon => "POCO COMÚN",
-            RarityTag::PowerUser => "RARO / PRO",
         }
     }
 }
@@ -87,30 +121,20 @@ impl Profile {
     pub fn description(self) -> &'static str {
         match self {
             Profile::PrivacyAntiAi => {
-                "Bloquea Recall AI, Copilot en barra lateral, telemetría de anuncios, SCOOBE, instalaciones silenciosas y búsqueda Bing."
+                "Bloquea Recall AI, Copilot, telemetría de entrada, experiencias personalizadas, anuncios y búsqueda Bing."
             }
             Profile::LowEnd => {
                 "Elimina apps UWP en segundo plano, transparencias, animaciones de ventanas y widgets para liberar RAM y GPU."
             }
             Profile::GamingSafe => {
-                "Activa Game Mode, apaga Game DVR/captura, elimina aceleración del ratón y reduce latencia de menús sin tocar anti-cheats."
+                "Activa Game Mode, apaga Game DVR/FSE/Xbox Bar, quita aceleración del ratón y reduce latencia sin tocar anti-cheats."
             }
             Profile::PowerUserPro => {
                 "Menú contextual clásico, Finalizar tarea en barra, extensiones visibles, abrir en Este Equipo y retardos cero."
             }
             Profile::UltraCleanAll => {
-                "Activa los 30 tweaks HKCU curados para máxima limpieza, velocidad y control. Todo queda respaldado en un único snapshot."
+                "Activa los 38 tweaks HKCU curados para máxima limpieza, velocidad y control. Todo respaldado en un único snapshot."
             }
-        }
-    }
-
-    pub fn accent_hex(self) -> u32 {
-        match self {
-            Profile::PrivacyAntiAi => 0x6366f1, // Índigo
-            Profile::LowEnd => 0x10b981,        // Esmeralda
-            Profile::GamingSafe => 0x06b6d4,    // Cian eléctrico
-            Profile::PowerUserPro => 0xf59e0b,  // Ámbar
-            Profile::UltraCleanAll => 0xf43f5e, // Rosa
         }
     }
 }
@@ -187,6 +211,7 @@ pub struct Tweak {
     pub hive: &'static str,
     pub risk: RiskLevel,
     pub rarity: RarityTag,
+    pub requires_admin: bool,
     pub profiles: &'static [Profile],
     pub action: TweakAction,
 }
@@ -211,6 +236,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::GamingSafe, Profile::PowerUserPro, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop".to_string(),
@@ -227,6 +253,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::GamingSafe, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize".to_string(),
@@ -243,6 +270,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop".to_string(),
@@ -259,6 +287,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop".to_string(),
@@ -275,6 +304,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Advanced,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop".to_string(),
@@ -291,6 +321,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::GamingSafe, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Mouse".to_string(),
@@ -307,6 +338,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -315,16 +347,17 @@ pub fn catalog() -> Vec<Tweak> {
             },
         },
 
-        // ── 2. Anti-IA y Privacidad (9 tweaks) ────────────────────────────────
+        // ── 2. Anti-IA y Privacidad (13 tweaks) ───────────────────────────────
         Tweak {
             id: "disable_windows_recall_ai",
             name: "Desactivar Windows Recall AI",
-            description: "Establece DisableAIDataAnalysis = 1 para bloquear el análisis y captura de pantalla de Recall.",
+            description: "Establece DisableAIDataAnalysis = 1 para bloquear el análisis y captura de pantalla de Recall (requiere Admin).",
             category: "Anti-IA y Privacidad",
             impact: "Anti-IA",
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: true,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Policies\Microsoft\Windows\WindowsAI".to_string(),
@@ -335,12 +368,13 @@ pub fn catalog() -> Vec<Tweak> {
         Tweak {
             id: "disable_copilot_sidebar",
             name: "Desactivar barra lateral de Copilot",
-            description: "Activa TurnOffWindowsCopilot = 1 para ocultar y deshabilitar la integración de Copilot en el escritorio.",
+            description: "Activa TurnOffWindowsCopilot = 1 para ocultar y deshabilitar Copilot en el escritorio (requiere Admin).",
             category: "Anti-IA y Privacidad",
             impact: "Anti-IA",
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: true,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Policies\Microsoft\Windows\WindowsCopilot".to_string(),
@@ -357,6 +391,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement".to_string(),
@@ -373,6 +408,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager".to_string(),
@@ -389,6 +425,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -405,6 +442,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo".to_string(),
@@ -415,17 +453,18 @@ pub fn catalog() -> Vec<Tweak> {
         Tweak {
             id: "disable_bing_start_search",
             name: "Desactivar búsqueda web (Bing) en Inicio",
-            description: "Evita enviar tus búsquedas locales a Bing y acelera los resultados al buscar archivos.",
+            description: "Establece BingSearchEnabled = 0 en CurrentVersion\\Search (funciona sin Admin) para acelerar búsquedas locales.",
             category: "Anti-IA y Privacidad",
             impact: "Latencia",
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::GamingSafe, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
-                subkey: r"Software\Policies\Microsoft\Windows\Explorer".to_string(),
-                value_name: "DisableSearchBoxSuggestions".to_string(),
-                target: 1,
+                subkey: r"Software\Microsoft\Windows\CurrentVersion\Search".to_string(),
+                value_name: "BingSearchEnabled".to_string(),
+                target: 0,
             },
         },
         Tweak {
@@ -437,6 +476,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager".to_string(),
@@ -453,6 +493,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager".to_string(),
@@ -460,8 +501,76 @@ pub fn catalog() -> Vec<Tweak> {
                 target: 0,
             },
         },
+        Tweak {
+            id: "disable_tailored_experiences",
+            name: "Desactivar experiencias personalizadas",
+            description: "Apaga TailoredExperiencesWithDiagnosticDataEnabled para evitar sugerencias basadas en telemetría.",
+            category: "Anti-IA y Privacidad",
+            impact: "Anti-IA",
+            hive: "HKCU",
+            risk: RiskLevel::Safe,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::PrivacyAntiAi, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\Windows\CurrentVersion\Privacy".to_string(),
+                value_name: "TailoredExperiencesWithDiagnosticDataEnabled".to_string(),
+                target: 0,
+            },
+        },
+        Tweak {
+            id: "disable_activity_feed",
+            name: "Desactivar historial de actividad",
+            description: "Establece EnableActivityFeed = 0 para detener el registro local de ventanas y apps abiertas.",
+            category: "Anti-IA y Privacidad",
+            impact: "Anti-IA",
+            hive: "HKCU",
+            risk: RiskLevel::Safe,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\Windows\CurrentVersion\ActivityStore".to_string(),
+                value_name: "EnableActivityFeed".to_string(),
+                target: 0,
+            },
+        },
+        Tweak {
+            id: "restrict_text_collection",
+            name: "Restringir recolección de texto escrito",
+            description: "Activa RestrictImplicitTextCollection = 1 para bloquear el muestreo automático de escritura en el sistema.",
+            category: "Anti-IA y Privacidad",
+            impact: "Anti-IA",
+            hive: "HKCU",
+            risk: RiskLevel::Safe,
+            rarity: RarityTag::PowerUser,
+            requires_admin: false,
+            profiles: &[Profile::PrivacyAntiAi, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\InputPersonalization".to_string(),
+                value_name: "RestrictImplicitTextCollection".to_string(),
+                target: 1,
+            },
+        },
+        Tweak {
+            id: "restrict_inking_collection",
+            name: "Restringir recolección de tinta y voz",
+            description: "Activa RestrictImplicitInkingCollection = 1 para evitar el envío implícito de trazos y entrada manuscrita.",
+            category: "Anti-IA y Privacidad",
+            impact: "Anti-IA",
+            hive: "HKCU",
+            risk: RiskLevel::Safe,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::PrivacyAntiAi, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\InputPersonalization".to_string(),
+                value_name: "RestrictImplicitInkingCollection".to_string(),
+                target: 1,
+            },
+        },
 
-        // ── 3. Gaming y Bajo Consumo (7 tweaks) ───────────────────────────────
+        // ── 3. Gaming y Bajo Consumo (10 tweaks) ──────────────────────────────
         Tweak {
             id: "disable_uwp_background_apps",
             name: "Bloquear apps UWP en segundo plano",
@@ -471,6 +580,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Advanced,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications".to_string(),
@@ -487,6 +597,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".to_string(),
@@ -503,6 +614,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop\WindowMetrics".to_string(),
@@ -519,6 +631,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::UltraCleanAll],
             action: TweakAction::SetString {
                 subkey: r"Control Panel\Desktop".to_string(),
@@ -535,6 +648,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::AffectsXbox,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"System\GameConfigStore".to_string(),
@@ -551,6 +665,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::AffectsXbox,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\GameDVR".to_string(),
@@ -567,11 +682,63 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\GameBar".to_string(),
                 value_name: "AutoGameModeEnabled".to_string(),
                 target: 1,
+            },
+        },
+        Tweak {
+            id: "disable_fse_dxgi_honor",
+            name: "Desactivar DXGI Honor FSE",
+            description: "Establece GameDVR_DXGIHonorFSEWindowsCompatible = 0 para reducir conflictos de pantalla completa exclusiva.",
+            category: "Gaming y Bajo Consumo",
+            impact: "Latencia",
+            hive: "HKCU",
+            risk: RiskLevel::AffectsXbox,
+            rarity: RarityTag::PowerUser,
+            requires_admin: false,
+            profiles: &[Profile::GamingSafe, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"System\GameConfigStore".to_string(),
+                value_name: "GameDVR_DXGIHonorFSEWindowsCompatible".to_string(),
+                target: 0,
+            },
+        },
+        Tweak {
+            id: "disable_fse_feature_flags",
+            name: "Desactivar flags EFSE de GameDVR",
+            description: "Fija GameDVR_EFSEFeatureFlags = 0 para deshabilitar optimizaciones forzadas heredadas de pantalla completa.",
+            category: "Gaming y Bajo Consumo",
+            impact: "Latencia",
+            hive: "HKCU",
+            risk: RiskLevel::AffectsXbox,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::GamingSafe, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"System\GameConfigStore".to_string(),
+                value_name: "GameDVR_EFSEFeatureFlags".to_string(),
+                target: 0,
+            },
+        },
+        Tweak {
+            id: "disable_xbox_nexus_bar",
+            name: "Desactivar botón Xbox Nexus para Game Bar",
+            description: "Establece UseNexusForGameBarEnabled = 0 para evitar que Game Bar intercepte el botón guía del mando.",
+            category: "Gaming y Bajo Consumo",
+            impact: "RAM / GPU",
+            hive: "HKCU",
+            risk: RiskLevel::AffectsXbox,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::GamingSafe, Profile::LowEnd, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\GameBar".to_string(),
+                value_name: "UseNexusForGameBarEnabled".to_string(),
+                target: 0,
             },
         },
 
@@ -585,6 +752,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::GamingSafe, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings".to_string(),
@@ -601,6 +769,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -617,6 +786,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -633,6 +803,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -641,7 +812,7 @@ pub fn catalog() -> Vec<Tweak> {
             },
         },
 
-        // ── 5. Interfaz (3 tweaks) ────────────────────────────────────────────
+        // ── 5. Interfaz (4 tweaks) ────────────────────────────────────────────
         Tweak {
             id: "disable_explorer_onedrive_ads",
             name: "Ocultar anuncios de OneDrive en Explorador",
@@ -651,6 +822,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::PowerUser,
+            requires_admin: false,
             profiles: &[Profile::PrivacyAntiAi, Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -667,6 +839,7 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Safe,
             rarity: RarityTag::Common,
+            requires_admin: false,
             profiles: &[Profile::LowEnd, Profile::PrivacyAntiAi, Profile::UltraCleanAll],
             action: TweakAction::SetDword {
                 subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced".to_string(),
@@ -683,9 +856,27 @@ pub fn catalog() -> Vec<Tweak> {
             hive: "HKCU",
             risk: RiskLevel::Advanced,
             rarity: RarityTag::Uncommon,
+            requires_admin: false,
             profiles: &[Profile::PowerUserPro, Profile::UltraCleanAll],
             action: TweakAction::SetEmptyDefaultString {
                 subkey: r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32".to_string(),
+            },
+        },
+        Tweak {
+            id: "disable_tips_tricks_353698",
+            name: "Ocultar consejos y trucos (353698)",
+            description: "Desactiva SubscribedContent-353698Enabled para quitar recomendaciones emergentes y trucos de Windows.",
+            category: "Interfaz",
+            impact: "Anti-IA",
+            hive: "HKCU",
+            risk: RiskLevel::Safe,
+            rarity: RarityTag::Uncommon,
+            requires_admin: false,
+            profiles: &[Profile::PrivacyAntiAi, Profile::LowEnd, Profile::UltraCleanAll],
+            action: TweakAction::SetDword {
+                subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager".to_string(),
+                value_name: "SubscribedContent-353698Enabled".to_string(),
+                target: 0,
             },
         },
     ]
@@ -776,7 +967,10 @@ pub fn is_tweak_applied(tweak: &Tweak, current: &RegistryValue) -> bool {
     *current == tweak.action.target_value()
 }
 
-pub fn optimization_score(tweaks: &[Tweak], states: &std::collections::HashMap<String, RegistryValue>) -> u32 {
+pub fn optimization_score(
+    tweaks: &[Tweak],
+    states: &std::collections::HashMap<String, RegistryValue>,
+) -> u32 {
     if tweaks.is_empty() {
         return 0;
     }
@@ -798,9 +992,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn catalog_has_30_unique_tweaks_in_5_categories() {
+    fn catalog_has_38_unique_tweaks_in_5_categories() {
         let tweaks = catalog();
-        assert_eq!(tweaks.len(), 30, "Se esperaban exactamente 30 tweaks");
+        assert_eq!(tweaks.len(), 38, "Se esperaban exactamente 38 tweaks");
 
         let mut ids = HashSet::new();
         let mut cats = HashSet::new();
@@ -819,6 +1013,43 @@ mod tests {
     }
 
     #[test]
+    fn bing_search_tweak_avoids_policies_key() {
+        let tweaks = catalog();
+        let bing = tweaks
+            .iter()
+            .find(|t| t.id == "disable_bing_start_search")
+            .expect("Falta disable_bing_start_search");
+        assert!(
+            !bing.action.subkey().to_lowercase().contains("policies"),
+            "disable_bing_start_search no debe usar Policies"
+        );
+        assert_eq!(
+            bing.action.subkey(),
+            r"Software\Microsoft\Windows\CurrentVersion\Search"
+        );
+        assert_eq!(bing.action.value_name(), "BingSearchEnabled");
+        assert_eq!(bing.action.target_value(), RegistryValue::Dword(0));
+        assert!(!bing.requires_admin);
+    }
+
+    #[test]
+    fn only_recall_and_copilot_require_admin() {
+        let tweaks = catalog();
+        let admin_ids: Vec<&str> = tweaks
+            .iter()
+            .filter(|t| t.requires_admin)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            admin_ids,
+            vec!["disable_windows_recall_ai", "disable_copilot_sidebar"],
+            "Solo Recall y Copilot deben requerir Admin"
+        );
+        let non_admin_count = tweaks.iter().filter(|t| !t.requires_admin).count();
+        assert_eq!(non_admin_count, 36);
+    }
+
+    #[test]
     fn all_5_profiles_are_non_empty() {
         let tweaks = catalog();
         assert_eq!(Profile::all().len(), 5);
@@ -830,7 +1061,7 @@ mod tests {
             .iter()
             .filter(|t| t.profiles.contains(&Profile::UltraCleanAll))
             .count();
-        assert_eq!(ultra, 30, "UltraCleanAll debe incluir los 30 tweaks");
+        assert_eq!(ultra, 38, "UltraCleanAll debe incluir los 38 tweaks");
     }
 
     #[test]
@@ -841,10 +1072,7 @@ mod tests {
             menu.action.target_value(),
             RegistryValue::RegSz("0".to_string())
         );
-        assert_eq!(
-            menu.action.target_value().display(),
-            "REG_SZ(\"0\")"
-        );
+        assert_eq!(menu.action.target_value().display(), "REG_SZ(\"0\")");
         assert!(is_tweak_applied(menu, &RegistryValue::RegSz("0".to_string())));
         assert!(!is_tweak_applied(menu, &RegistryValue::RegSz("400".to_string())));
     }

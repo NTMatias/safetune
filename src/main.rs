@@ -1,5 +1,6 @@
 mod apps;
 mod charts;
+mod recommended;
 mod snapshot;
 mod startup;
 mod theme;
@@ -7,15 +8,18 @@ mod tools;
 mod tweaks;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_input, Space,
 };
 use iced::{Alignment, Color, Element, Font, Length, Subscription, Task};
-use sysinfo::{get_current_pid, ProcessesToUpdate, System};
+use sysinfo::{
+    get_current_pid, CpuRefreshKind, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System,
+};
 
 use apps::{remove_appx_package, scan_installed_bloatware, BloatAppSpec};
+use recommended::{install_via_winget, open_url, AppCategory, InstallState, RecommendedApp};
 use snapshot::{
     build_dry_run_plan, create_snapshot_from_plan, list_snapshots, rollback_snapshot,
     save_snapshot, DryRunItem, Snapshot,
@@ -26,22 +30,27 @@ use tools::{
     set_power_plan, PowerPlan,
 };
 use tweaks::{
-    apply_tweak, catalog, is_tweak_applied, optimization_score, read_current_state, Profile,
-    RarityTag, RegistryValue, RiskLevel, Tweak, CATEGORIES,
+    apply_tweak, catalog, is_running_as_admin, is_tweak_applied, optimization_score,
+    read_current_state, relaunch_as_admin, Profile, RarityTag, RegistryValue, RiskLevel, Tweak,
+    CATEGORIES,
 };
 
-const MAX_SPARKLINE_SAMPLES: usize = 30;
+const MAX_SPARKLINE_SAMPLES: usize = 36;
+const CONTENT_MAX_WIDTH: f32 = 1260.0;
 
 fn main() -> iced::Result {
+    // Usa la GPU integrada para scroll suave de 60+ FPS y bajo consumo; tiny-skia queda de fallback.
+    std::env::set_var("WGPU_POWER_PREFERENCE", "low");
+
     iced::application(
-        "SafeTune v0.2 — Optimizador Cyber Shield de Windows",
+        "SafeTune v0.3 — Optimizador Minimalista de Windows",
         update,
         view,
     )
     .theme(|_| theme::app_theme())
     .default_font(Font::with_name("Fira Sans"))
     .subscription(subscription)
-    .window_size((1220.0, 760.0))
+    .window_size((1280.0, 800.0))
     .run_with(SafeTune::new)
 }
 
@@ -50,6 +59,7 @@ enum Tab {
     Profiles,
     Tweaks,
     Tools,
+    Recommended,
     Startup,
     Apps,
     Snapshots,
@@ -74,6 +84,15 @@ enum Message {
     ConfirmRemoveApp(String),
     CancelRemoveApp,
     AppRemoved(Result<String, String>),
+    // Apps Recomendadas (winget)
+    RecSearchChanged(String),
+    RecFilterCategory(Option<AppCategory>),
+    InstallRecommended(String),
+    RecommendedInstalled(String, Result<(), String>),
+    OpenRecommendedUrl(String),
+    // Admin / Elevación
+    RelaunchAsAdmin,
+    AdminRelaunchResult(Result<(), String>),
     // Herramientas Pro
     RestartExplorer,
     ExplorerRestarted(Result<String, String>),
@@ -87,12 +106,14 @@ enum Message {
     PowerPlansLoaded(Vec<PowerPlan>),
     ActivatePowerPlan(String),
     PowerPlanActivated(Result<String, String>),
-    // Telemetría
+    // Telemetría y animación
     RefreshMetrics,
+    AnimationTick,
 }
 
 struct SafeTune {
     tab: Tab,
+    is_admin: bool,
     tweaks: Vec<Tweak>,
     current_states: HashMap<String, RegistryValue>,
     selected_ids: HashSet<String>,
@@ -104,6 +125,11 @@ struct SafeTune {
     bloat_apps: Vec<BloatAppSpec>,
     pending_remove_app: Option<String>,
     scanning_apps: bool,
+    // Apps Recomendadas
+    recommended_apps: Vec<RecommendedApp>,
+    recommended_search: String,
+    recommended_category: Option<AppCategory>,
+    install_states: HashMap<String, InstallState>,
     // Herramientas Pro
     temp_bytes: Option<u64>,
     temp_files: usize,
@@ -111,6 +137,11 @@ struct SafeTune {
     last_temp_report: Option<String>,
     power_plans: Vec<PowerPlan>,
     tool_busy: bool,
+    // Feedback táctil transitorio en botones
+    action_feedback: HashMap<&'static str, (&'static str, Instant)>,
+    // Animación del gauge
+    display_score: f32,
+    target_score: f32,
     // Estado general y telemetría
     status_banner: String,
     sys: System,
@@ -123,14 +154,21 @@ struct SafeTune {
 
 impl SafeTune {
     fn new() -> (Self, Task<Message>) {
+        let is_admin = is_running_as_admin();
         let tweaks = catalog();
         let mut current_states = HashMap::new();
         for t in &tweaks {
             current_states.insert(t.id.to_string(), read_current_state(t));
         }
 
-        // Bajo consumo de RAM: System::new() en vez de System::new_all()
-        let mut sys = System::new();
+        let initial_score = optimization_score(&tweaks, &current_states) as f32;
+
+        // Inicialización ligera con CPU + memoria para métricas reales en vivo
+        let mut sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::everything())
+                .with_memory(MemoryRefreshKind::everything()),
+        );
         refresh_sysinfo(&mut sys);
         let (self_ram_mb, total_ram_pct, cpu_pct) = read_metrics(&sys);
 
@@ -139,8 +177,21 @@ impl SafeTune {
         cpu_history.push_back(cpu_pct);
         ram_history.push_back(total_ram_pct);
 
+        let banner = if is_admin {
+            format!(
+                "SafeTune v0.3 listo (Administrador). {} tweaks HKCU reversibles disponibles.",
+                tweaks.len()
+            )
+        } else {
+            format!(
+                "Modo Estándar activo. 36/{} tweaks disponibles sin Admin; Recall y Copilot se omiten automáticamente.",
+                tweaks.len()
+            )
+        };
+
         let app = Self {
             tab: Tab::Profiles,
+            is_admin,
             tweaks,
             current_states,
             selected_ids: HashSet::new(),
@@ -152,14 +203,20 @@ impl SafeTune {
             bloat_apps: apps::curated_bloatware(),
             pending_remove_app: None,
             scanning_apps: false,
+            recommended_apps: recommended::catalog(),
+            recommended_search: String::new(),
+            recommended_category: None,
+            install_states: HashMap::new(),
             temp_bytes: None,
             temp_files: 0,
             temp_busy: false,
             last_temp_report: None,
             power_plans: Vec::new(),
             tool_busy: false,
-            status_banner: "Cyber Shield listo. Selecciona un perfil o explora los 30 tweaks HKCU reversibles."
-                .to_string(),
+            action_feedback: HashMap::new(),
+            display_score: 0.0,
+            target_score: initial_score,
+            status_banner: banner,
             sys,
             self_ram_mb,
             total_ram_pct,
@@ -176,6 +233,20 @@ impl SafeTune {
             self.current_states
                 .insert(t.id.to_string(), read_current_state(t));
         }
+        self.target_score = optimization_score(&self.tweaks, &self.current_states) as f32;
+    }
+
+    fn set_feedback(&mut self, key: &'static str, label: &'static str) {
+        self.action_feedback.insert(key, (label, Instant::now()));
+    }
+
+    fn feedback_label<'a>(&'a self, key: &'static str, default: &'a str) -> &'a str {
+        if let Some((label, at)) = self.action_feedback.get(key) {
+            if at.elapsed() < Duration::from_secs(2) {
+                return label;
+            }
+        }
+        default
     }
 
     fn applied_count(&self) -> usize {
@@ -193,11 +264,15 @@ impl SafeTune {
     fn detected_bloat_count(&self) -> usize {
         self.bloat_apps.iter().filter(|a| a.installed).count()
     }
+
+    fn needs_gauge_animation(&self) -> bool {
+        (self.display_score - self.target_score).abs() > 0.25
+    }
 }
 
 fn refresh_sysinfo(sys: &mut System) {
+    sys.refresh_cpu_all();
     sys.refresh_memory();
-    sys.refresh_cpu_usage();
     if let Ok(pid) = get_current_pid() {
         sys.refresh_processes(ProcessesToUpdate::Some(&[pid]));
     }
@@ -217,8 +292,24 @@ fn read_metrics(sys: &System) -> (f64, f32, f32) {
     (self_ram_mb, total_ram_pct, cpu_pct)
 }
 
-fn subscription(_state: &SafeTune) -> Subscription<Message> {
-    iced::time::every(Duration::from_secs(2)).map(|_| Message::RefreshMetrics)
+fn subscription(state: &SafeTune) -> Subscription<Message> {
+    let metrics = iced::time::every(Duration::from_secs(1)).map(|_| Message::RefreshMetrics);
+    if state.needs_gauge_animation() {
+        let anim = iced::time::every(Duration::from_millis(33)).map(|_| Message::AnimationTick);
+        Subscription::batch([metrics, anim])
+    } else {
+        metrics
+    }
+}
+
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected.trim_end())
+    } else {
+        collected
+    }
 }
 
 fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
@@ -259,8 +350,12 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
         }
         Message::SelectProfile(profile) => {
             state.selected_ids.clear();
+            let mut admin_in_profile = 0usize;
             for t in &state.tweaks {
                 if t.profiles.contains(&profile) {
+                    if t.requires_admin {
+                        admin_in_profile += 1;
+                    }
                     state.selected_ids.insert(t.id.to_string());
                 }
             }
@@ -270,12 +365,23 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
             state.dry_run = Some(plan);
             state.category_filter = None;
             state.search_query.clear();
-            state.status_banner = format!(
-                "Perfil '{}' cargado: {} tweaks seleccionados ({} producirían cambios).",
-                profile.label(),
-                state.selected_ids.len(),
-                changes
-            );
+
+            if !state.is_admin && admin_in_profile > 0 {
+                state.status_banner = format!(
+                    "Perfil '{}' cargado: {} tweaks ({} cambios). {} requieren Admin y se omitirán en Modo Estándar.",
+                    profile.label(),
+                    state.selected_ids.len(),
+                    changes,
+                    admin_in_profile
+                );
+            } else {
+                state.status_banner = format!(
+                    "Perfil '{}' cargado: {} tweaks seleccionados ({} producirían cambios).",
+                    profile.label(),
+                    state.selected_ids.len(),
+                    changes
+                );
+            }
             state.tab = Tab::Tweaks;
         }
         Message::SearchChanged(q) => {
@@ -310,6 +416,7 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
                 let ids: Vec<String> = state.selected_ids.iter().cloned().collect();
                 let plan = build_dry_run_plan(&ids, &state.tweaks);
                 let changes = plan.iter().filter(|i| i.will_change).count();
+                state.set_feedback("dry_run", "✓ Simulado");
                 state.status_banner = format!(
                     "Dry-Run completado: {} de {} tweaks modificarán el registro.",
                     changes,
@@ -323,8 +430,29 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
                 state.status_banner = "No hay tweaks seleccionados.".to_string();
                 return Task::none();
             }
-            let ids: Vec<String> = state.selected_ids.iter().cloned().collect();
-            let plan = build_dry_run_plan(&ids, &state.tweaks);
+
+            // En Modo Estándar omitimos automáticamente tweaks requires_admin para evitar os error 5.
+            let mut eligible_ids = Vec::new();
+            let mut skipped_admin = 0usize;
+            for id in &state.selected_ids {
+                if let Some(t) = state.tweaks.iter().find(|t| t.id == id) {
+                    if t.requires_admin && !state.is_admin {
+                        skipped_admin += 1;
+                    } else {
+                        eligible_ids.push(id.clone());
+                    }
+                }
+            }
+
+            if eligible_ids.is_empty() {
+                state.status_banner = format!(
+                    "{} tweaks seleccionados requieren Admin. Pulsa 'Reiniciar como Admin' arriba.",
+                    skipped_admin
+                );
+                return Task::none();
+            }
+
+            let plan = build_dry_run_plan(&eligible_ids, &state.tweaks);
             let snap = create_snapshot_from_plan(
                 &format!(
                     "{} tweaks aplicados",
@@ -333,8 +461,14 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
                 &plan,
             );
             if snap.entries.is_empty() {
-                state.status_banner =
-                    "Todos los tweaks seleccionados ya estaban aplicados.".to_string();
+                state.status_banner = if skipped_admin > 0 {
+                    format!(
+                        "Los tweaks estándar ya estaban aplicados. ({} omitidos: requieren Admin).",
+                        skipped_admin
+                    )
+                } else {
+                    "Todos los tweaks seleccionados ya estaban aplicados.".to_string()
+                };
                 return Task::none();
             }
             if let Err(e) = save_snapshot(&snap) {
@@ -357,16 +491,22 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
             state.snapshots = list_snapshots();
             state.dry_run = None;
             if errors.is_empty() {
+                state.set_feedback("apply", "✓ Aplicado");
+                let skipped_note = if skipped_admin > 0 {
+                    format!(" ({} omitidos: requieren Admin)", skipped_admin)
+                } else {
+                    String::new()
+                };
                 state.status_banner = format!(
-                    "Snapshot '{}' guardado. {} cambios aplicados con éxito.",
+                    "Snapshot '{}' guardado. {} cambios aplicados.{skipped_note}",
                     snap.id, applied
                 );
             } else {
                 state.status_banner = format!(
-                    "Aplicados {}/{} cambios. Errores: {}",
+                    "Aplicados {}/{} cambios. Revisa permisos: {}",
                     applied,
                     snap.entries.len(),
-                    errors.join(" | ")
+                    truncate_text(&errors.join(" | "), 95)
                 );
             }
         }
@@ -376,6 +516,7 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
                     Ok(n) => {
                         state.reload_states();
                         state.dry_run = None;
+                        state.set_feedback("rollback", "✓ Listo");
                         state.status_banner = format!(
                             "Snapshot '{}' revertido: {} valores restaurados al estado previo.",
                             snap.id, n
@@ -419,6 +560,7 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
             state.scanning_apps = false;
             let count = list.iter().filter(|a| a.installed).count();
             state.bloat_apps = list;
+            state.set_feedback("scan_apps", "✓ Listo");
             state.status_banner = format!(
                 "Escaneo completado: {} apps bloatware detectadas.",
                 count
@@ -457,6 +599,73 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
             }
             Err(e) => state.status_banner = format!("No se pudo eliminar: {}", e),
         },
+        Message::RecSearchChanged(q) => {
+            state.recommended_search = q;
+        }
+        Message::RecFilterCategory(cat) => {
+            state.recommended_category = cat;
+        }
+        Message::InstallRecommended(winget_id) => {
+            state
+                .install_states
+                .insert(winget_id.clone(), InstallState::Installing);
+            state.status_banner = format!("Instalando {} vía winget...", winget_id);
+            let id_for_task = winget_id.clone();
+            return Task::perform(
+                async move {
+                    let id_inner = id_for_task.clone();
+                    let res = tokio::task::spawn_blocking(move || install_via_winget(&id_inner))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    (id_for_task, res)
+                },
+                |(id, res)| Message::RecommendedInstalled(id, res),
+            );
+        }
+        Message::RecommendedInstalled(winget_id, res) => match res {
+            Ok(()) => {
+                state
+                    .install_states
+                    .insert(winget_id.clone(), InstallState::Installed);
+                state.status_banner = format!("✓ {} instalada correctamente con winget.", winget_id);
+            }
+            Err(err) => {
+                state
+                    .install_states
+                    .insert(winget_id.clone(), InstallState::Failed(err.clone()));
+                state.status_banner = format!(
+                    "Error instalando {}: {}",
+                    winget_id,
+                    truncate_text(&err, 80)
+                );
+            }
+        },
+        Message::OpenRecommendedUrl(url) => {
+            if let Err(e) = open_url(&url) {
+                state.status_banner = e;
+            } else {
+                state.status_banner = format!("Abriendo {} en el navegador...", url);
+            }
+        }
+        Message::RelaunchAsAdmin => {
+            state.status_banner = "Solicitando permisos de Administrador (UAC)...".to_string();
+            return Task::perform(
+                async {
+                    tokio::task::spawn_blocking(relaunch_as_admin)
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                Message::AdminRelaunchResult,
+            );
+        }
+        Message::AdminRelaunchResult(res) => match res {
+            Ok(()) => {
+                std::process::exit(0);
+            }
+            Err(e) => {
+                state.status_banner = e;
+            }
+        },
         Message::RestartExplorer => {
             state.tool_busy = true;
             state.status_banner = "Reiniciando explorer.exe...".to_string();
@@ -471,10 +680,13 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
         }
         Message::ExplorerRestarted(res) => {
             state.tool_busy = false;
-            state.status_banner = match res {
-                Ok(msg) => msg,
-                Err(e) => format!("Error reiniciando Explorer: {}", e),
-            };
+            match res {
+                Ok(msg) => {
+                    state.set_feedback("explorer", "✓ Listo");
+                    state.status_banner = msg;
+                }
+                Err(e) => state.status_banner = format!("Error reiniciando Explorer: {}", e),
+            }
         }
         Message::ScanTemp => {
             state.temp_busy = true;
@@ -509,9 +721,10 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
             state.temp_busy = false;
             let freed_mb = freed as f64 / (1024.0 * 1024.0);
             let report = format!(
-                "Liberados {:.1} MB · {} archivos eliminados · {} en uso/omitidos",
+                "Liberados {:.1} MB · {} eliminados · {} en uso",
                 freed_mb, deleted, skipped
             );
+            state.set_feedback("clean_temp", "✓ Listo");
             state.status_banner = format!("Limpieza %TEMP% completada. {}", report);
             state.last_temp_report = Some(report);
             return Task::perform(
@@ -537,10 +750,13 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
         }
         Message::DnsFlushed(res) => {
             state.tool_busy = false;
-            state.status_banner = match res {
-                Ok(msg) => msg,
-                Err(e) => format!("Error al vaciar DNS: {}", e),
-            };
+            match res {
+                Ok(msg) => {
+                    state.set_feedback("flush_dns", "✓ Listo");
+                    state.status_banner = msg;
+                }
+                Err(e) => state.status_banner = format!("Error al vaciar DNS: {}", e),
+            }
         }
         Message::RefreshPowerPlans => {
             return Task::perform(
@@ -596,6 +812,17 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
                 state.ram_history.pop_front();
             }
             state.ram_history.push_back(total_pct);
+            state
+                .action_feedback
+                .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(2));
+        }
+        Message::AnimationTick => {
+            let diff = state.target_score - state.display_score;
+            if diff.abs() <= 0.25 {
+                state.display_score = state.target_score;
+            } else {
+                state.display_score += diff * 0.18;
+            }
         }
     }
     Task::none()
@@ -603,31 +830,48 @@ fn update(state: &mut SafeTune, message: Message) -> Task<Message> {
 
 fn badge<'a>(label: &'a str, accent: Color) -> Element<'a, Message> {
     container(text(label).size(10).color(accent))
-        .padding([3, 8])
+        .padding([3, 7])
         .style(theme::badge_style(accent))
         .into()
+}
+
+fn two_col_grid<'a>(items: Vec<Element<'a, Message>>, gap: f32) -> Element<'a, Message> {
+    let mut grid = column![].spacing(gap);
+    let mut iter = items.into_iter();
+    while let Some(left) = iter.next() {
+        let right = iter
+            .next()
+            .unwrap_or_else(|| Space::with_width(Length::Fill).into());
+        grid = grid.push(
+            row![
+                container(left).width(Length::Fill),
+                container(right).width(Length::Fill),
+            ]
+            .spacing(gap),
+        );
+    }
+    grid.into()
 }
 
 fn view(state: &SafeTune) -> Element<'_, Message> {
     let applied_count = state.applied_count();
     let total_tweaks = state.tweaks.len();
-    let score = optimization_score(&state.tweaks, &state.current_states);
     let bloat_count = state.detected_bloat_count();
 
     let nav_item = |label: String, tab: Tab| {
         let active = state.tab == tab;
         let indicator = container(Space::with_width(3))
             .width(Length::Fixed(3.0))
-            .height(Length::Fixed(22.0))
+            .height(Length::Fixed(20.0))
             .style(if active {
-                theme::active_bar_style(theme::EMERALD)
+                theme::active_bar_style(theme::EMERALD_BRIGHT)
             } else {
                 theme::active_bar_style(Color::TRANSPARENT)
             });
 
         let btn = button(text(label).size(13))
             .width(Length::Fill)
-            .padding([10, 12])
+            .padding([9, 12])
             .style(theme::btn_nav(active))
             .on_press(Message::SelectTab(tab));
 
@@ -641,7 +885,7 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
             text("Puntuación de Optimización")
                 .size(11)
                 .color(theme::TEXT_SECONDARY),
-            charts::score_gauge(score, applied_count, total_tweaks),
+            charts::score_gauge(state.display_score, applied_count, total_tweaks),
         ]
         .align_x(Alignment::Center)
         .spacing(4)
@@ -662,13 +906,13 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
     let sidebar = container(
         column![
             row![
-                container(Space::with_width(4))
-                    .width(Length::Fixed(4.0))
-                    .height(Length::Fixed(32.0))
-                    .style(theme::accent_strip_style(theme::EMERALD)),
+                container(Space::with_width(3))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(30.0))
+                    .style(theme::accent_strip_style(theme::EMERALD_BRIGHT)),
                 column![
-                    text("SafeTune").size(22).color(theme::TEXT_PRIMARY),
-                    text("v0.2 · Cyber Shield")
+                    text("SafeTune").size(21).color(theme::TEXT_PRIMARY),
+                    text("v0.3 · Minimal")
                         .size(11)
                         .color(theme::EMERALD_SOFT),
                 ]
@@ -676,12 +920,13 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center)
             .spacing(10),
-            Space::with_height(10),
+            Space::with_height(8),
             gauge_panel,
-            Space::with_height(10),
+            Space::with_height(8),
             nav_item("Perfiles".to_string(), Tab::Profiles),
             nav_item(format!("Tweaks Pro ({})", total_tweaks), Tab::Tweaks),
             nav_item("Herramientas Pro".to_string(), Tab::Tools),
+            nav_item("Apps Recomendadas".to_string(), Tab::Recommended),
             nav_item("Inicio de Windows".to_string(), Tab::Startup),
             nav_item("Apps Bloatware".to_string(), Tab::Apps),
             nav_item("Snapshots / Revertir".to_string(), Tab::Snapshots),
@@ -691,18 +936,18 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
                     counter_row(
                         "Tweaks activos",
                         format!("{}/{}", applied_count, total_tweaks),
-                        theme::EMERALD_SOFT,
+                        theme::EMERALD_BRIGHT,
                     ),
                     counter_row(
                         "Snapshots",
                         state.snapshots.len().to_string(),
-                        theme::CYAN_SOFT,
+                        theme::TEXT_PRIMARY,
                     ),
                     counter_row(
                         "Bloat detectado",
                         bloat_count.to_string(),
                         if bloat_count > 0 {
-                            theme::AMBER
+                            theme::TEXT_PRIMARY
                         } else {
                             theme::TEXT_MUTED
                         },
@@ -717,10 +962,10 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
                 .size(10)
                 .color(theme::TEXT_MUTED),
         ]
-        .spacing(6)
+        .spacing(5)
         .padding(14),
     )
-    .width(240)
+    .width(236)
     .height(Length::Fill)
     .style(theme::sidebar_style);
 
@@ -732,57 +977,85 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
             column![
                 text("CPU").size(10).color(theme::TEXT_MUTED),
                 text(format!("{:.0}%", state.cpu_pct))
-                    .size(13)
-                    .color(theme::CYAN_SOFT),
+                    .size(14)
+                    .color(theme::EMERALD_BRIGHT),
             ]
+            .width(Length::Fixed(34.0))
             .spacing(1),
-            charts::sparkline(&cpu_samples, theme::CYAN, 74.0, 28.0),
+            charts::sparkline(&cpu_samples, theme::EMERALD_BRIGHT, 78.0, 28.0),
         ]
         .align_y(Alignment::Center)
         .spacing(8)
         .padding([6, 10]),
     )
-    .style(theme::metric_chip_style(theme::CYAN));
+    .width(Length::Shrink)
+    .style(theme::metric_chip_style(theme::EMERALD_BRIGHT));
 
     let ram_chip = container(
         row![
             column![
-                text("RAM SO").size(10).color(theme::TEXT_MUTED),
+                text("RAM").size(10).color(theme::TEXT_MUTED),
                 text(format!("{:.0}%", state.total_ram_pct))
-                    .size(13)
-                    .color(theme::EMERALD_SOFT),
+                    .size(14)
+                    .color(theme::TEXT_PRIMARY),
             ]
+            .width(Length::Fixed(34.0))
             .spacing(1),
-            charts::sparkline(&ram_samples, theme::EMERALD, 74.0, 28.0),
+            charts::sparkline(&ram_samples, theme::TEXT_PRIMARY, 78.0, 28.0),
         ]
         .align_y(Alignment::Center)
         .spacing(8)
         .padding([6, 10]),
     )
-    .style(theme::metric_chip_style(theme::EMERALD));
+    .width(Length::Shrink)
+    .style(theme::metric_chip_style(theme::TEXT_SECONDARY));
 
     let self_chip = container(
         column![
-            text("SafeTune").size(10).color(theme::TEXT_MUTED),
+            text("App").size(10).color(theme::TEXT_MUTED),
             text(format!("{:.1} MB", state.self_ram_mb))
                 .size(13)
-                .color(theme::INDIGO_SOFT),
+                .color(theme::TEXT_SECONDARY),
         ]
         .align_x(Alignment::Center)
         .spacing(1)
-        .padding([6, 12]),
+        .padding([6, 10]),
     )
-    .style(theme::metric_chip_style(theme::INDIGO));
+    .width(Length::Shrink)
+    .style(theme::metric_chip_style(theme::BORDER_BRIGHT));
+
+    let admin_controls: Element<'_, Message> = if state.is_admin {
+        badge("ADMIN ACTIVO", theme::EMERALD_BRIGHT)
+    } else {
+        row![
+            badge("MODO ESTÁNDAR", theme::TEXT_SECONDARY),
+            button(text("Reiniciar como Admin").size(11))
+                .style(theme::btn_accent(theme::EMERALD))
+                .padding([5, 10])
+                .width(Length::Shrink)
+                .on_press(Message::RelaunchAsAdmin),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6)
+        .into()
+    };
+
+    let banner_display = truncate_text(&state.status_banner, 130);
 
     let header = container(
         row![
             column![
-                text("Estado del sistema").size(10).color(theme::TEXT_MUTED),
-                text(&state.status_banner)
+                row![
+                    text("Estado").size(10).color(theme::TEXT_MUTED),
+                    Space::with_width(8),
+                    admin_controls,
+                ]
+                .align_y(Alignment::Center),
+                text(banner_display)
                     .size(12)
                     .color(theme::TEXT_PRIMARY),
             ]
-            .spacing(2)
+            .spacing(4)
             .width(Length::Fill),
             cpu_chip,
             ram_chip,
@@ -799,21 +1072,27 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
         Tab::Profiles => view_profiles(state),
         Tab::Tweaks => view_tweaks(state),
         Tab::Tools => view_tools(state),
+        Tab::Recommended => view_recommended(state),
         Tab::Startup => view_startup(state),
         Tab::Apps => view_apps(state),
         Tab::Snapshots => view_snapshots(state),
     };
 
-    let content = row![
-        sidebar,
-        column![header, container(body).height(Length::Fill).width(Length::Fill)]
-            .spacing(14)
-            .padding(16)
-            .width(Length::Fill)
-            .height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let main_inner = column![header, container(body).height(Length::Fill).width(Length::Fill)]
+        .spacing(14)
+        .padding(16)
+        .width(Length::Fill)
+        .max_width(CONTENT_MAX_WIDTH)
+        .height(Length::Fill);
+
+    let main_centered = container(main_inner)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center);
+
+    let content = row![sidebar, main_centered]
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     container(content)
         .width(Length::Fill)
@@ -822,42 +1101,17 @@ fn view(state: &SafeTune) -> Element<'_, Message> {
         .into()
 }
 
-fn hex_color(hex: u32) -> Color {
-    Color::from_rgb8(
-        ((hex >> 16) & 0xFF) as u8,
-        ((hex >> 8) & 0xFF) as u8,
-        (hex & 0xFF) as u8,
-    )
-}
-
 fn view_profiles(state: &SafeTune) -> Element<'_, Message> {
-    let mut cards = column![
-        row![
-            column![
-                text("Perfiles Curados Cyber Shield")
-                    .size(21)
-                    .color(theme::TEXT_PRIMARY),
-                text("Cada perfil selecciona únicamente tweaks HKCU verificables y genera un snapshot JSON reversible antes de escribir.")
-                    .size(13)
-                    .color(theme::TEXT_SECONDARY),
-            ]
-            .spacing(3)
-            .width(Length::Fill),
-            badge("5 PERFILES", theme::INDIGO_SOFT),
-        ]
-        .align_y(Alignment::Center),
-        Space::with_height(6),
-    ]
-    .spacing(10);
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
 
     for profile in Profile::all() {
-        let accent = hex_color(profile.accent_hex());
         let matching: Vec<&Tweak> = state
             .tweaks
             .iter()
             .filter(|t| t.profiles.contains(profile))
             .collect();
         let count = matching.len();
+        let admin_count = matching.iter().filter(|t| t.requires_admin).count();
         let already = matching
             .iter()
             .filter(|t| {
@@ -869,57 +1123,102 @@ fn view_profiles(state: &SafeTune) -> Element<'_, Message> {
             })
             .count();
 
+        let is_primary = *profile == Profile::UltraCleanAll;
+        let accent = if is_primary {
+            theme::EMERALD_BRIGHT
+        } else {
+            theme::EMERALD
+        };
+
+        let meta_text = if admin_count > 0 && !state.is_admin {
+            format!(
+                "{} tweaks · {}/{} activos · {} requieren Admin",
+                count, already, count, admin_count
+            )
+        } else {
+            format!("{} tweaks incluidos · {}/{} activos", count, already, count)
+        };
+
         let card = container(
-            row![
-                container(Space::with_width(5))
-                    .width(Length::Fixed(5.0))
-                    .height(Length::Fixed(64.0))
-                    .style(theme::accent_strip_style(accent)),
-                column![
-                    row![
-                        text(profile.label()).size(17).color(theme::TEXT_PRIMARY),
-                        badge(profile.short_tag(), accent),
-                    ]
-                    .align_y(Alignment::Center)
-                    .spacing(10),
-                    text(profile.description())
-                        .size(12)
-                        .color(theme::TEXT_SECONDARY),
-                    text(format!(
-                        "{} tweaks incluidos  ·  {}/{} ya activos",
-                        count, already, count
-                    ))
-                    .size(11)
-                    .color(accent),
+            column![
+                row![
+                    container(Space::with_width(3))
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fixed(20.0))
+                        .style(theme::accent_strip_style(accent)),
+                    text(profile.label()).size(16).color(theme::TEXT_PRIMARY),
+                    Space::with_width(Length::Fill),
+                    badge(profile.short_tag(), accent),
                 ]
-                .spacing(5)
-                .width(Length::Fill),
-                button(text("Cargar y simular").size(13))
-                    .style(theme::btn_accent(accent))
-                    .padding([10, 16])
-                    .on_press(Message::SelectProfile(*profile)),
+                .align_y(Alignment::Center)
+                .spacing(8),
+                text(profile.description())
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+                Space::with_height(2),
+                row![
+                    text(meta_text).size(11).color(theme::TEXT_MUTED),
+                    Space::with_width(Length::Fill),
+                    button(text("Cargar y simular").size(12))
+                        .style(if is_primary {
+                            theme::btn_primary
+                        } else {
+                            theme::btn_secondary
+                        })
+                        .padding([7, 14])
+                        .width(Length::Shrink)
+                        .on_press(Message::SelectProfile(*profile)),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
             ]
-            .align_y(Alignment::Center)
-            .spacing(14)
+            .spacing(8)
             .padding(14),
         )
         .width(Length::Fill)
-        .style(theme::card_highlight_style(accent));
+        .style(theme::card_maybe_highlight_style(
+            is_primary.then_some(theme::EMERALD),
+        ));
 
-        cards = cards.push(card);
+        cards.push(card.into());
     }
 
-    scrollable(cards).style(theme::scrollable_style).into()
+    let layout = column![
+        row![
+            column![
+                text("Perfiles Curados").size(20).color(theme::TEXT_PRIMARY),
+                text("Cada perfil selecciona únicamente tweaks HKCU verificables y genera un snapshot JSON reversible.")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            badge("5 PERFILES", theme::EMERALD_SOFT),
+        ]
+        .align_y(Alignment::Center),
+        Space::with_height(4),
+        two_col_grid(cards, 12.0),
+    ]
+    .spacing(10);
+
+    scrollable(layout)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
 }
 
 fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
     let selected_count = state.selected_ids.len();
+    let dry_run_label = state.feedback_label("dry_run", "Simular (Dry-Run)");
+    let apply_label = state.feedback_label("apply", "Aplicar con Snapshot");
 
     let header_bar = row![
         column![
-            text("Tweaks Pro (HKCU)").size(21).color(theme::TEXT_PRIMARY),
+            text(format!("Tweaks Pro ({})", state.tweaks.len()))
+                .size(20)
+                .color(theme::TEXT_PRIMARY),
             text(format!(
-                "{} seleccionados · 100% reversibles con snapshot",
+                "{} seleccionados · 100% HKCU reversibles con snapshot",
                 selected_count
             ))
             .size(12)
@@ -927,21 +1226,25 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
         ]
         .spacing(2)
         .width(Length::Fill),
-        button(text("Seleccionar Raros/Pro").size(12))
-            .style(theme::btn_accent(theme::INDIGO_SOFT))
-            .padding([8, 12])
+        button(text("Raros / Pro").size(12))
+            .style(theme::btn_secondary)
+            .padding([7, 12])
+            .width(Length::Shrink)
             .on_press(Message::SelectPowerUsers),
         button(text("Limpiar").size(12))
             .style(theme::btn_secondary)
-            .padding([8, 12])
+            .padding([7, 12])
+            .width(Length::Shrink)
             .on_press(Message::ClearSelection),
-        button(text("Simular (Dry-Run)").size(12))
-            .style(theme::btn_accent(theme::AMBER))
-            .padding([8, 14])
+        button(text(dry_run_label).size(12))
+            .style(theme::btn_accent(theme::EMERALD))
+            .padding([7, 13])
+            .width(Length::Shrink)
             .on_press(Message::SimulateDryRun),
-        button(text("Aplicar con Snapshot").size(12))
+        button(text(apply_label).size(12))
             .style(theme::btn_primary)
-            .padding([8, 14])
+            .padding([7, 14])
+            .width(Length::Shrink)
             .on_press(Message::ApplySelected),
     ]
     .align_y(Alignment::Center)
@@ -952,12 +1255,13 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
         &state.search_query,
     )
     .on_input(Message::SearchChanged)
-    .padding([9, 12])
+    .padding([8, 12])
     .size(13)
     .style(theme::text_input_style);
 
     let mut pills = row![button(text("Todos").size(11))
-        .padding([5, 12])
+        .padding([5, 11])
+        .width(Length::Shrink)
         .style(theme::btn_filter_pill(
             state.category_filter.is_none(),
             theme::EMERALD,
@@ -967,17 +1271,11 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
 
     for cat in CATEGORIES {
         let active = state.category_filter == Some(*cat);
-        let accent = match *cat {
-            "Latencia" => theme::CYAN,
-            "Anti-IA y Privacidad" => theme::INDIGO_SOFT,
-            "Gaming y Bajo Consumo" => theme::EMERALD,
-            "Productividad Pro" => theme::AMBER,
-            _ => theme::ROSE,
-        };
         pills = pills.push(
             button(text(*cat).size(11))
                 .padding([5, 11])
-                .style(theme::btn_filter_pill(active, accent))
+                .width(Length::Shrink)
+                .style(theme::btn_filter_pill(active, theme::EMERALD))
                 .on_press(Message::FilterCategory(Some(*cat))),
         );
     }
@@ -1005,17 +1303,17 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
         })
         .collect();
 
-    let mut list = column![].spacing(8);
+    let mut list = column![].spacing(10);
 
     if let Some(plan) = &state.dry_run {
         let changes_count = plan.iter().filter(|i| i.will_change).count();
         let mut dry_col = column![
             row![
                 text("Vista previa de simulación (Dry-Run Diff)")
-                    .size(15)
-                    .color(theme::AMBER),
+                    .size(14)
+                    .color(theme::EMERALD_SOFT),
                 Space::with_width(Length::Fill),
-                badge("CAMBIOS PENDIENTES", theme::AMBER),
+                badge("PENDIENTES", theme::EMERALD),
                 text(format!("{}/{}", changes_count, plan.len()))
                     .size(12)
                     .color(theme::TEXT_PRIMARY),
@@ -1028,7 +1326,7 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
 
         for item in plan {
             let (tag, tag_color) = if item.will_change {
-                ("CAMBIA", theme::AMBER)
+                ("CAMBIA", theme::EMERALD_BRIGHT)
             } else {
                 ("IGUAL", theme::TEXT_MUTED)
             };
@@ -1044,13 +1342,13 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
                         })
                         .width(Length::Fill),
                     text(format!(
-                        "{}  →  {}",
+                        "{} → {}",
                         item.current.display(),
                         item.target.display()
                     ))
                     .size(11)
                     .color(if item.will_change {
-                        theme::CYAN_SOFT
+                        theme::EMERALD_SOFT
                     } else {
                         theme::TEXT_MUTED
                     }),
@@ -1061,7 +1359,7 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
         }
 
         list = list.push(
-            container(dry_col.padding(14))
+            container(dry_col.padding(12))
                 .width(Length::Fill)
                 .style(theme::dry_run_panel_style),
         );
@@ -1079,6 +1377,7 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
             .style(theme::card_style),
         );
     } else {
+        let mut cards: Vec<Element<'_, Message>> = Vec::with_capacity(filtered.len());
         for t in filtered {
             let checked = state.selected_ids.contains(t.id);
             let current = state
@@ -1089,43 +1388,32 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
             let applied = is_tweak_applied(t, &current);
 
             let risk_color = match t.risk {
-                RiskLevel::Safe => theme::EMERALD_SOFT,
-                RiskLevel::AffectsXbox => theme::AMBER,
-                RiskLevel::Advanced => theme::ROSE,
-            };
-
-            let rarity_color = match t.rarity {
-                RarityTag::PowerUser => theme::INDIGO_SOFT,
-                RarityTag::Uncommon => theme::CYAN_SOFT,
-                RarityTag::Common => theme::TEXT_SECONDARY,
+                RiskLevel::Safe => theme::TEXT_MUTED,
+                RiskLevel::AffectsXbox => theme::TEXT_SECONDARY,
+                RiskLevel::Advanced => theme::DANGER,
             };
 
             let id_owned = t.id.to_string();
 
-            let mut badges_row = row![badge(t.impact, theme::CYAN)].spacing(6);
-            if t.rarity != RarityTag::Common {
-                badges_row = badges_row.push(badge(t.rarity.badge_label(), rarity_color));
-            }
-            badges_row = badges_row.push(badge(t.risk.label(), risk_color));
-            badges_row = badges_row.push(badge(
+            let mut badges_row = row![badge(
                 if applied { "APLICADO" } else { "SIN APLICAR" },
                 if applied {
-                    theme::EMERALD_SOFT
+                    theme::EMERALD_BRIGHT
                 } else {
                     theme::TEXT_MUTED
                 },
-            ));
+            )]
+            .spacing(5);
 
-            let top = row![
-                checkbox(t.name, checked)
-                    .on_toggle(move |v| Message::ToggleTweak(id_owned.clone(), v))
-                    .size(17)
-                    .style(theme::checkbox_style),
-                Space::with_width(Length::Fill),
-                badges_row,
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10);
+            if t.requires_admin {
+                badges_row = badges_row.push(badge("ADMIN", theme::DANGER));
+            }
+            if t.rarity == RarityTag::PowerUser {
+                badges_row = badges_row.push(badge("PRO", theme::EMERALD_SOFT));
+            }
+            if t.risk != RiskLevel::Safe {
+                badges_row = badges_row.push(badge(t.risk.label(), risk_color));
+            }
 
             let val_name = if t.action.value_name().is_empty() {
                 "(Default)"
@@ -1133,22 +1421,37 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
                 t.action.value_name()
             };
 
+            let reg_summary = truncate_text(
+                &format!(
+                    "{}\\{} [{}]",
+                    t.hive,
+                    t.action.subkey(),
+                    val_name
+                ),
+                62,
+            );
+
             let card = container(
                 column![
-                    top,
+                    row![
+                        checkbox(t.name, checked)
+                            .on_toggle(move |v| Message::ToggleTweak(id_owned.clone(), v))
+                            .size(16)
+                            .style(theme::checkbox_style),
+                    ]
+                    .align_y(Alignment::Center),
+                    badges_row,
                     text(t.description).size(12).color(theme::TEXT_SECONDARY),
                     text(format!(
-                        "{}\\{} [{}]  ·  Actual: {}  →  Objetivo: {}",
-                        t.hive,
-                        t.action.subkey(),
-                        val_name,
+                        "{}  ·  {} → {}",
+                        reg_summary,
                         current.display(),
                         t.action.target_value().display()
                     ))
-                    .size(11)
+                    .size(10)
                     .color(theme::TEXT_MUTED),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .padding(12),
             )
             .width(Length::Fill)
@@ -1156,8 +1459,10 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
                 applied.then_some(theme::EMERALD),
             ));
 
-            list = list.push(card);
+            cards.push(card.into());
         }
+
+        list = list.push(two_col_grid(cards, 10.0));
     }
 
     column![
@@ -1176,104 +1481,120 @@ fn view_tweaks(state: &SafeTune) -> Element<'_, Message> {
 fn view_tools(state: &SafeTune) -> Element<'_, Message> {
     let temp_info = match state.temp_bytes {
         Some(bytes) => format!(
-            "Espacio actual en %TEMP%: {:.1} MB ({} archivos)",
+            "%TEMP% actual: {:.1} MB ({} archivos)",
             bytes as f64 / (1024.0 * 1024.0),
             state.temp_files
         ),
         None => "Pulsa 'Escanear' para calcular el tamaño de %TEMP%.".to_string(),
     };
 
+    let explorer_label = if state.tool_busy {
+        "Ejecutando..."
+    } else {
+        state.feedback_label("explorer", "Reiniciar Explorer")
+    };
+
     let explorer_card = container(
-        row![
-            container(Space::with_width(4))
-                .width(Length::Fixed(4.0))
-                .height(Length::Fixed(48.0))
-                .style(theme::accent_strip_style(theme::CYAN)),
-            column![
+        column![
+            row![
+                container(Space::with_width(3))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(18.0))
+                    .style(theme::accent_strip_style(theme::EMERALD)),
                 text("Reiniciar Explorador de Windows")
-                    .size(16)
+                    .size(15)
                     .color(theme::TEXT_PRIMARY),
-                text("Relanza limpiamente explorer.exe para aplicar al instante cambios de barra de tareas y menú contextual sin reiniciar el PC.")
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY),
             ]
-            .spacing(3)
-            .width(Length::Fill),
-            button(text(if state.tool_busy { "Ejecutando..." } else { "Reiniciar Explorer" }).size(12))
-                .style(theme::btn_accent(theme::CYAN))
-                .padding([10, 16])
+            .align_y(Alignment::Center)
+            .spacing(8),
+            text("Relanza limpiamente explorer.exe para aplicar cambios de barra de tareas y menú contextual sin reiniciar el PC.")
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+            Space::with_height(2),
+            button(text(explorer_label).size(12))
+                .style(theme::btn_secondary)
+                .padding([7, 14])
+                .width(Length::Shrink)
                 .on_press_maybe((!state.tool_busy).then_some(Message::RestartExplorer)),
         ]
-        .align_y(Alignment::Center)
-        .spacing(14)
+        .spacing(8)
         .padding(14),
     )
     .width(Length::Fill)
     .style(theme::card_style);
 
+    let clean_label = if state.temp_busy {
+        "Limpiando..."
+    } else {
+        state.feedback_label("clean_temp", "Limpiar %TEMP%")
+    };
+
     let mut temp_col = column![
-        text("Limpiador rápido de %TEMP%")
-            .size(16)
-            .color(theme::TEXT_PRIMARY),
-        text("Borra únicamente archivos desbloqueados dentro de tu carpeta temporal de usuario. Nunca toca archivos del sistema ni descargas.")
+        row![
+            container(Space::with_width(3))
+                .width(Length::Fixed(3.0))
+                .height(Length::Fixed(18.0))
+                .style(theme::accent_strip_style(theme::EMERALD_BRIGHT)),
+            text("Limpiador rápido de %TEMP%")
+                .size(15)
+                .color(theme::TEXT_PRIMARY),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8),
+        text("Borra únicamente archivos desbloqueados dentro de tu carpeta temporal de usuario.")
             .size(12)
             .color(theme::TEXT_SECONDARY),
         text(temp_info).size(12).color(theme::EMERALD_SOFT),
     ]
-    .spacing(3)
-    .width(Length::Fill);
+    .spacing(6);
 
     if let Some(report) = &state.last_temp_report {
-        temp_col = temp_col.push(text(report).size(11).color(theme::CYAN_SOFT));
+        temp_col = temp_col.push(text(report).size(11).color(theme::TEXT_SECONDARY));
     }
 
-    let temp_card = container(
+    temp_col = temp_col.push(
         row![
-            container(Space::with_width(4))
-                .width(Length::Fixed(4.0))
-                .height(Length::Fixed(62.0))
-                .style(theme::accent_strip_style(theme::EMERALD)),
-            temp_col,
-            row![
-                button(text("Escanear").size(12))
-                    .style(theme::btn_secondary)
-                    .padding([9, 14])
-                    .on_press_maybe((!state.temp_busy).then_some(Message::ScanTemp)),
-                button(text(if state.temp_busy { "Limpiando..." } else { "Limpiar %TEMP%" }).size(12))
-                    .style(theme::btn_primary)
-                    .padding([9, 14])
-                    .on_press_maybe((!state.temp_busy).then_some(Message::CleanTemp)),
-            ]
-            .spacing(8),
+            button(text("Escanear").size(12))
+                .style(theme::btn_secondary)
+                .padding([7, 13])
+                .width(Length::Shrink)
+                .on_press_maybe((!state.temp_busy).then_some(Message::ScanTemp)),
+            button(text(clean_label).size(12))
+                .style(theme::btn_primary)
+                .padding([7, 14])
+                .width(Length::Shrink)
+                .on_press_maybe((!state.temp_busy).then_some(Message::CleanTemp)),
         ]
-        .align_y(Alignment::Center)
-        .spacing(14)
-        .padding(14),
-    )
-    .width(Length::Fill)
-    .style(theme::card_style);
+        .spacing(8),
+    );
 
+    let temp_card = container(temp_col.padding(14))
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+    let dns_label = state.feedback_label("flush_dns", "Flush DNS");
     let dns_card = container(
-        row![
-            container(Space::with_width(4))
-                .width(Length::Fixed(4.0))
-                .height(Length::Fixed(48.0))
-                .style(theme::accent_strip_style(theme::INDIGO_SOFT)),
-            column![
-                text("Vaciar caché DNS").size(16).color(theme::TEXT_PRIMARY),
-                text("Ejecuta ipconfig /flushdns para resolver problemas de conexión o refrescar rutas DNS obsoletas.")
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY),
+        column![
+            row![
+                container(Space::with_width(3))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(18.0))
+                    .style(theme::accent_strip_style(theme::TEXT_SECONDARY)),
+                text("Vaciar caché DNS").size(15).color(theme::TEXT_PRIMARY),
             ]
-            .spacing(3)
-            .width(Length::Fill),
-            button(text("Flush DNS").size(12))
-                .style(theme::btn_accent(theme::INDIGO_SOFT))
-                .padding([10, 16])
+            .align_y(Alignment::Center)
+            .spacing(8),
+            text("Ejecuta ipconfig /flushdns para refrescar rutas DNS obsoletas o resolver errores de red.")
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+            Space::with_height(2),
+            button(text(dns_label).size(12))
+                .style(theme::btn_secondary)
+                .padding([7, 14])
+                .width(Length::Shrink)
                 .on_press_maybe((!state.tool_busy).then_some(Message::FlushDns)),
         ]
-        .align_y(Alignment::Center)
-        .spacing(14)
+        .spacing(8)
         .padding(14),
     )
     .width(Length::Fill)
@@ -1281,29 +1602,23 @@ fn view_tools(state: &SafeTune) -> Element<'_, Message> {
 
     let mut plans_col = column![
         row![
-            column![
-                text("Planes de Energía (powercfg)")
-                    .size(16)
-                    .color(theme::TEXT_PRIMARY),
-                text("Cambia entre los planes de energía disponibles en Windows con un solo clic.")
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            button(text("Actualizar").size(12))
+            text("Planes de Energía")
+                .size(15)
+                .color(theme::TEXT_PRIMARY),
+            Space::with_width(Length::Fill),
+            button(text("Actualizar").size(11))
                 .style(theme::btn_secondary)
-                .padding([7, 12])
+                .padding([5, 11])
+                .width(Length::Shrink)
                 .on_press(Message::RefreshPowerPlans),
         ]
         .align_y(Alignment::Center),
-        Space::with_height(6),
     ]
     .spacing(8);
 
     if state.power_plans.is_empty() {
         plans_col = plans_col.push(
-            text("No se pudieron detectar planes de energía o aún se están cargando.")
+            text("Cargando planes de energía (powercfg)...")
                 .size(12)
                 .color(theme::TEXT_MUTED),
         );
@@ -1311,11 +1626,12 @@ fn view_tools(state: &SafeTune) -> Element<'_, Message> {
         for plan in &state.power_plans {
             let guid = plan.guid.clone();
             let trailing: Element<'_, Message> = if plan.active {
-                badge("ACTIVO", theme::EMERALD_SOFT)
+                badge("ACTIVO", theme::EMERALD_BRIGHT)
             } else {
-                button(text("Activar").size(12))
-                    .style(theme::btn_accent(theme::AMBER))
-                    .padding([6, 14])
+                button(text("Activar").size(11))
+                    .style(theme::btn_accent(theme::EMERALD))
+                    .padding([5, 12])
+                    .width(Length::Shrink)
                     .on_press_maybe(
                         (!state.tool_busy).then_some(Message::ActivatePowerPlan(guid)),
                     )
@@ -1325,17 +1641,15 @@ fn view_tools(state: &SafeTune) -> Element<'_, Message> {
             plans_col = plans_col.push(
                 container(
                     row![
-                        column![
-                            text(&plan.name).size(14).color(theme::TEXT_PRIMARY),
-                            text(&plan.guid).size(10).color(theme::TEXT_MUTED),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
+                        text(&plan.name)
+                            .size(13)
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Length::Fill),
                         trailing,
                     ]
                     .align_y(Alignment::Center)
-                    .spacing(10)
-                    .padding([10, 12]),
+                    .spacing(8)
+                    .padding([8, 10]),
                 )
                 .width(Length::Fill)
                 .style(theme::card_maybe_highlight_style(
@@ -1349,31 +1663,224 @@ fn view_tools(state: &SafeTune) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::card_style);
 
+    let grid = two_col_grid(
+        vec![
+            explorer_card.into(),
+            temp_card.into(),
+            dns_card.into(),
+            power_card.into(),
+        ],
+        12.0,
+    );
+
     let col = column![
-        text("Herramientas Pro").size(21).color(theme::TEXT_PRIMARY),
+        text("Herramientas Pro").size(20).color(theme::TEXT_PRIMARY),
         text("Utilidades rápidas y seguras para aplicar cambios al instante y mantener Windows limpio.")
-            .size(13)
+            .size(12)
             .color(theme::TEXT_SECONDARY),
         Space::with_height(4),
-        explorer_card,
-        temp_card,
-        dns_card,
-        power_card,
+        grid,
     ]
     .spacing(10);
 
-    scrollable(col).style(theme::scrollable_style).into()
+    scrollable(col)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
+}
+
+fn view_recommended(state: &SafeTune) -> Element<'_, Message> {
+    let header = row![
+        column![
+            text("Apps Recomendadas (winget)")
+                .size(20)
+                .color(theme::TEXT_PRIMARY),
+            text("Catálogo curado de 12 utilidades ligeras y open-source instalables con un clic.")
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        badge("12 APPS", theme::EMERALD_SOFT),
+    ]
+    .align_y(Alignment::Center);
+
+    let search = text_input(
+        "Buscar utilidad por nombre, ID de winget o descripción...",
+        &state.recommended_search,
+    )
+    .on_input(Message::RecSearchChanged)
+    .padding([8, 12])
+    .size(13)
+    .style(theme::text_input_style);
+
+    let mut pills = row![button(text("Todas").size(11))
+        .padding([5, 11])
+        .width(Length::Shrink)
+        .style(theme::btn_filter_pill(
+            state.recommended_category.is_none(),
+            theme::EMERALD,
+        ))
+        .on_press(Message::RecFilterCategory(None))]
+    .spacing(6);
+
+    for cat in AppCategory::all() {
+        let active = state.recommended_category == Some(*cat);
+        pills = pills.push(
+            button(text(cat.label()).size(11))
+                .padding([5, 11])
+                .width(Length::Shrink)
+                .style(theme::btn_filter_pill(active, theme::EMERALD))
+                .on_press(Message::RecFilterCategory(Some(*cat))),
+        );
+    }
+
+    let query = state.recommended_search.trim().to_lowercase();
+    let filtered: Vec<&RecommendedApp> = state
+        .recommended_apps
+        .iter()
+        .filter(|app| {
+            if let Some(cat) = state.recommended_category {
+                if app.category != cat {
+                    return false;
+                }
+            }
+            if query.is_empty() {
+                return true;
+            }
+            app.name.to_lowercase().contains(&query)
+                || app.winget_id.to_lowercase().contains(&query)
+                || app.description.to_lowercase().contains(&query)
+                || app.category.label().to_lowercase().contains(&query)
+        })
+        .collect();
+
+    let content: Element<'_, Message> = if filtered.is_empty() {
+        container(
+            text("No se encontraron utilidades que coincidan con tu búsqueda.")
+                .size(13)
+                .color(theme::TEXT_SECONDARY),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
+    } else {
+        let mut cards: Vec<Element<'_, Message>> = Vec::with_capacity(filtered.len());
+        for app in filtered {
+            let install_state = state
+                .install_states
+                .get(app.winget_id)
+                .cloned()
+                .unwrap_or(InstallState::Idle);
+            let id_owned = app.winget_id.to_string();
+            let url_owned = app.url.to_string();
+
+            let (install_btn, status_note): (Element<'_, Message>, Option<Element<'_, Message>>) =
+                match install_state {
+                    InstallState::Idle => (
+                        button(text("Instalar (winget)").size(12))
+                            .style(theme::btn_primary)
+                            .padding([6, 12])
+                            .width(Length::Shrink)
+                            .on_press(Message::InstallRecommended(id_owned))
+                            .into(),
+                        None,
+                    ),
+                    InstallState::Installing => (
+                        button(text("Instalando...").size(12))
+                            .style(theme::btn_secondary)
+                            .padding([6, 12])
+                            .width(Length::Shrink)
+                            .into(),
+                        None,
+                    ),
+                    InstallState::Installed => (
+                        button(text("✓ Instalada").size(12))
+                            .style(theme::btn_accent(theme::EMERALD_BRIGHT))
+                            .padding([6, 12])
+                            .width(Length::Shrink)
+                            .into(),
+                        None,
+                    ),
+                    InstallState::Failed(err) => (
+                        button(text("Reintentar").size(12))
+                            .style(theme::btn_danger)
+                            .padding([6, 12])
+                            .width(Length::Shrink)
+                            .on_press(Message::InstallRecommended(id_owned))
+                            .into(),
+                        Some(
+                            text(truncate_text(&err, 72))
+                                .size(10)
+                                .color(theme::DANGER)
+                                .into(),
+                        ),
+                    ),
+                };
+
+            let mut card_col = column![
+                row![
+                    text(app.name).size(15).color(theme::TEXT_PRIMARY),
+                    Space::with_width(Length::Fill),
+                    badge(app.category.label(), theme::TEXT_SECONDARY),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+                text(app.winget_id).size(10).color(theme::EMERALD_SOFT),
+                text(app.description).size(12).color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(5);
+
+            if let Some(note) = status_note {
+                card_col = card_col.push(note);
+            }
+
+            card_col = card_col.push(
+                row![
+                    install_btn,
+                    button(text("Web").size(12))
+                        .style(theme::btn_secondary)
+                        .padding([6, 12])
+                        .width(Length::Shrink)
+                        .on_press(Message::OpenRecommendedUrl(url_owned)),
+                ]
+                .spacing(8),
+            );
+
+            cards.push(
+                container(card_col.padding(14))
+                    .width(Length::Fill)
+                    .style(theme::card_style)
+                    .into(),
+            );
+        }
+
+        two_col_grid(cards, 12.0)
+    };
+
+    column![
+        header,
+        search,
+        pills,
+        scrollable(content)
+            .height(Length::Fill)
+            .style(theme::scrollable_style),
+    ]
+    .spacing(10)
+    .height(Length::Fill)
+    .into()
 }
 
 fn view_startup(state: &SafeTune) -> Element<'_, Message> {
     let mut col = column![
         text("Programas de Inicio (HKCU\\...\\Run)")
-            .size(21)
+            .size(20)
             .color(theme::TEXT_PRIMARY),
         text("Desactivar mueve la entrada de forma reversible a HKCU\\Software\\SafeTune\\DisabledRun.")
-            .size(13)
+            .size(12)
             .color(theme::TEXT_SECONDARY),
-        Space::with_height(6),
+        Space::with_height(4),
     ]
     .spacing(8);
 
@@ -1394,17 +1901,19 @@ fn view_startup(state: &SafeTune) -> Element<'_, Message> {
             let card = container(
                 row![
                     column![
-                        text(&entry.name).size(15).color(theme::TEXT_PRIMARY),
-                        text(&entry.command).size(11).color(theme::TEXT_MUTED),
+                        text(&entry.name).size(14).color(theme::TEXT_PRIMARY),
+                        text(truncate_text(&entry.command, 95))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
                     ]
                     .spacing(3)
                     .width(Length::Fill),
                     badge(
                         if entry.enabled { "ACTIVO" } else { "DESACTIVADO" },
                         if entry.enabled {
-                            theme::EMERALD_SOFT
+                            theme::EMERALD_BRIGHT
                         } else {
-                            theme::AMBER
+                            theme::TEXT_MUTED
                         },
                     ),
                     button(
@@ -1420,7 +1929,8 @@ fn view_startup(state: &SafeTune) -> Element<'_, Message> {
                     } else {
                         theme::btn_primary
                     })
-                    .padding([7, 14])
+                    .padding([6, 14])
+                    .width(Length::Shrink)
                     .on_press(Message::ToggleStartup(name)),
                 ]
                 .align_y(Alignment::Center)
@@ -1433,37 +1943,39 @@ fn view_startup(state: &SafeTune) -> Element<'_, Message> {
         }
     }
 
-    scrollable(col).style(theme::scrollable_style).into()
+    scrollable(col)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
 }
 
 fn view_apps(state: &SafeTune) -> Element<'_, Message> {
+    let scan_label = if state.scanning_apps {
+        "Escaneando..."
+    } else {
+        state.feedback_label("scan_apps", "Escanear apps")
+    };
+
     let header = row![
         column![
             text("Apps Bloatware (Lista Blanca Segura)")
-                .size(21)
+                .size(20)
                 .color(theme::TEXT_PRIMARY),
             text("Solo se listan paquetes Appx no esenciales. La eliminación requiere confirmación explícita.")
-                .size(13)
+                .size(12)
                 .color(theme::TEXT_SECONDARY),
         ]
         .spacing(2)
         .width(Length::Fill),
-        button(
-            text(if state.scanning_apps {
-                "Escaneando..."
-            } else {
-                "Escanear apps"
-            })
-            .size(12),
-        )
-        .style(theme::btn_primary)
-        .padding([9, 14])
-        .on_press_maybe((!state.scanning_apps).then_some(Message::ScanApps)),
+        button(text(scan_label).size(12))
+            .style(theme::btn_primary)
+            .padding([8, 14])
+            .width(Length::Shrink)
+            .on_press_maybe((!state.scanning_apps).then_some(Message::ScanApps)),
     ]
     .align_y(Alignment::Center);
 
-    let mut col = column![header, Space::with_height(6)].spacing(8);
-
+    let mut cards: Vec<Element<'_, Message>> = Vec::new();
     for app in &state.bloat_apps {
         let trailing: Element<'_, Message> = if let Some(full) = &app.package_full_name {
             if state.pending_remove_app.as_deref() == Some(full.as_str()) {
@@ -1471,10 +1983,12 @@ fn view_apps(state: &SafeTune) -> Element<'_, Message> {
                     button(text("Confirmar").size(12))
                         .style(theme::btn_danger)
                         .padding([6, 12])
+                        .width(Length::Shrink)
                         .on_press(Message::ConfirmRemoveApp(full.clone())),
                     button(text("Cancelar").size(12))
                         .style(theme::btn_secondary)
                         .padding([6, 12])
+                        .width(Length::Shrink)
                         .on_press(Message::CancelRemoveApp),
                 ]
                 .spacing(6)
@@ -1483,6 +1997,7 @@ fn view_apps(state: &SafeTune) -> Element<'_, Message> {
                 button(text("Eliminar").size(12))
                     .style(theme::btn_danger)
                     .padding([6, 14])
+                    .width(Length::Shrink)
                     .on_press(Message::RequestRemoveApp(full.clone()))
                     .into()
             }
@@ -1493,7 +2008,7 @@ fn view_apps(state: &SafeTune) -> Element<'_, Message> {
         let card = container(
             row![
                 column![
-                    text(app.display_name).size(15).color(theme::TEXT_PRIMARY),
+                    text(app.display_name).size(14).color(theme::TEXT_PRIMARY),
                     text(app.description).size(12).color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -1507,16 +2022,21 @@ fn view_apps(state: &SafeTune) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::card_style);
 
-        col = col.push(card);
+        cards.push(card.into());
     }
 
-    scrollable(col).style(theme::scrollable_style).into()
+    let col = column![header, Space::with_height(4), two_col_grid(cards, 10.0)].spacing(8);
+
+    scrollable(col)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
 }
 
 fn view_snapshots(state: &SafeTune) -> Element<'_, Message> {
     let mut col = column![
         text("Snapshots Transaccionales")
-            .size(21)
+            .size(20)
             .color(theme::TEXT_PRIMARY),
         text(format!(
             "Guardados localmente en: {}",
@@ -1524,7 +2044,7 @@ fn view_snapshots(state: &SafeTune) -> Element<'_, Message> {
         ))
         .size(12)
         .color(theme::TEXT_SECONDARY),
-        Space::with_height(6),
+        Space::with_height(4),
     ]
     .spacing(8);
 
@@ -1544,12 +2064,12 @@ fn view_snapshots(state: &SafeTune) -> Element<'_, Message> {
             let id = snap.id.clone();
             let card = container(
                 row![
-                    container(Space::with_width(4))
-                        .width(Length::Fixed(4.0))
-                        .height(Length::Fixed(40.0))
-                        .style(theme::accent_strip_style(theme::CYAN)),
+                    container(Space::with_width(3))
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fixed(34.0))
+                        .style(theme::accent_strip_style(theme::EMERALD)),
                     column![
-                        text(&snap.id).size(14).color(theme::CYAN_SOFT),
+                        text(&snap.id).size(14).color(theme::EMERALD_SOFT),
                         text(format!(
                             "{}  —  {} ({} cambios)",
                             snap.created_at,
@@ -1563,7 +2083,8 @@ fn view_snapshots(state: &SafeTune) -> Element<'_, Message> {
                     .width(Length::Fill),
                     button(text("Revertir Snapshot").size(12))
                         .style(theme::btn_primary)
-                        .padding([8, 14])
+                        .padding([7, 14])
+                        .width(Length::Shrink)
                         .on_press(Message::RollbackSnapshot(id)),
                 ]
                 .align_y(Alignment::Center)
@@ -1577,5 +2098,8 @@ fn view_snapshots(state: &SafeTune) -> Element<'_, Message> {
         }
     }
 
-    scrollable(col).style(theme::scrollable_style).into()
+    scrollable(col)
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .into()
 }
