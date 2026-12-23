@@ -15,3 +15,10 @@ chrono = { version = "0.4", features = ["serde"] }
 sysinfo = "0.31"
 dirs = "5"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
